@@ -350,6 +350,8 @@ class TallyClient:
                         <FILTERS>VoucherTypeFilter, DateFilter</FILTERS>
                         <FETCH>GUID</FETCH>
                         <FETCH>MASTERID</FETCH>
+                        <FETCH>VCHKEY</FETCH>
+                        <FETCH>ALTERID</FETCH>
                         <FETCH>VOUCHERTYPENAME</FETCH>
                         <FETCH>VOUCHERNUMBER</FETCH>
                         <FETCH>DATE</FETCH>
@@ -408,6 +410,8 @@ class TallyClient:
                         <TYPE>Voucher</TYPE>
                         <FETCH>GUID</FETCH>
                         <FETCH>MASTERID</FETCH>
+                        <FETCH>VCHKEY</FETCH>
+                        <FETCH>ALTERID</FETCH>
                         <FETCH>VOUCHERTYPENAME</FETCH>
                         <FETCH>VOUCHERNUMBER</FETCH>
                         <FETCH>DATE</FETCH>
@@ -1786,7 +1790,8 @@ class TallyClient:
                               voucher_number=None, narration="", reference=None,
                               inventory_entries=None, party_name=None, party_gstin=None,
                               party_address=None, party_country="India", place_of_supply=None,
-                              gst_registration_type="Regular", action="Create", master_id=None, remote_id=None):
+                              gst_registration_type="Regular", action="Create", master_id=None, remote_id=None,
+                              vchkey=None, alter_id=None):
         """
         Create (or, with action="Alter", update) a Sales voucher in Tally
         (VCHTYPE="Sales") - unlike
@@ -1835,15 +1840,24 @@ class TallyClient:
             master_id (str, optional): Tally's own internal voucher ID
                 (LASTVCHID from a prior create's response) - sent as a
                 secondary hint alongside remote_id below.
-            remote_id (str, optional): Our own stable external key for this
-                voucher (e.g. the bill name) - sent as the REMOTEID
-                ATTRIBUTE on <VOUCHER>, Tally's own Sync-protocol mechanism
-                for an external system to track one object across Create and
-                every later Alter. NOT the same as a <GUID> child element
-                (that's Tally's own auto-generated internal field - it
-                ignores any value sent there, confirmed live). Pass the SAME
-                value on the original Create and on every later Alter for
-                that same voucher.
+            remote_id (str, optional): Tally's OWN real GUID for this voucher
+                (looked up after Create, e.g. via get_vouchers - NOT a
+                self-invented value, Tally ignores those) - sent as the
+                REMOTEID attribute on <VOUCHER> and mirrored as a <GUID>
+                child element too, matching Tally's own documented Alter
+                sample (tallysolutions.com): REMOTEID == GUID == the value
+                Tally assigned on create.
+            vchkey (str, optional): Tally's own VCHKEY for this voucher
+                (also from get_vouchers) - sent as the VCHKEY attribute on
+                <VOUCHER> alongside REMOTEID, per the same documented
+                sample. Only meaningful for action="Alter".
+            alter_id (str, optional): Tally's own ALTERID for this voucher
+                (also from get_vouchers) - Tally's optimistic-concurrency
+                token for the object; sent as the <ALTERID> child element
+                on Alter. Without it, Tally has been observed to silently
+                create a new voucher instead of matching the existing one,
+                even with correct MASTERID/REMOTEID/VCHKEY. Only meaningful
+                for action="Alter".
 
         Returns:
             str: XML response confirming creation/update
@@ -1977,31 +1991,21 @@ class TallyClient:
             if place_of_supply else ""
         )
         master_id_xml = f"<MASTERID>{master_id}</MASTERID>" if master_id else ""
-        # REMOTEID must be an ATTRIBUTE on <VOUCHER>, not a <GUID> child
-        # element - a <GUID> child is Tally's own auto-generated internal
-        # field (it ignores any value we send there, confirmed live), while
-        # REMOTEID is the attribute Tally's own Sync protocol uses for
-        # exactly this purpose: an external system's stable key for the
-        # SAME object across Create and every later Alter.
+        alter_id_xml = f"<ALTERID>{alter_id}</ALTERID>" if alter_id else ""
+        # REMOTEID/VCHKEY must be ATTRIBUTES on <VOUCHER>, matching Tally's
+        # own documented Alter sample exactly (tallysolutions.com) - a
+        # <GUID> child ALONE is Tally's auto-generated internal field (it
+        # ignores any value we send there, confirmed live), but that sample
+        # sends GUID too, mirroring REMOTEID's value, so it's included here
+        # as well for a Create to carry forward.
         remote_id_attr = f' REMOTEID="{remote_id}"' if remote_id else ""
+        vchkey_attr = f' VCHKEY="{vchkey}"' if vchkey else ""
+        guid_xml = f"<GUID>{remote_id}</GUID>" if remote_id else ""
 
-        xml_request = f"""<ENVELOPE>
-    <HEADER>
-        <TALLYREQUEST>Import Data</TALLYREQUEST>
-    </HEADER>
-    <BODY>
-        <IMPORTDATA>
-            <REQUESTDESC>
-                <REPORTNAME>Vouchers</REPORTNAME>
-                <STATICVARIABLES>
-                    <SVCURRENTCOMPANY>{company_name}</SVCURRENTCOMPANY>
-                </STATICVARIABLES>
-            </REQUESTDESC>
-            <REQUESTDATA>
-                {master_messages_xml}
-                <TALLYMESSAGE xmlns:UDF="TallyUDF">
-                    <VOUCHER VCHTYPE="Sales" ACTION="{action}"{remote_id_attr}>
+        voucher_xml = f"""<VOUCHER VCHTYPE="Sales" ACTION="{action}"{remote_id_attr}{vchkey_attr} OBJVIEW="{persisted_view}">
                         {master_id_xml}
+                        {alter_id_xml}
+                        {guid_xml}
                         <DATE>{date}</DATE>
                         <EFFECTIVEDATE>{date}</EFFECTIVEDATE>
                         <VOUCHERTYPENAME>Sales</VOUCHERTYPENAME>
@@ -2021,7 +2025,34 @@ class TallyClient:
                         <PERSISTEDVIEW>{persisted_view}</PERSISTEDVIEW>
                         {ledger_entries_xml}
                         {inventory_entries_xml}
-                    </VOUCHER>
+                    </VOUCHER>"""
+
+        # NOTE: an earlier attempt used a different DESC-based envelope for
+        # Alter (TALLYREQUEST=Import, HEADER/ID=Vouchers, SVVCHIMPORTFORMAT)
+        # modeled on a tallysolutions.com sample - that sample is for
+        # Tally's newer REST/Developer gateway, not the classic XML-over-
+        # port-9000 Import Data gateway this client actually talks to.
+        # Tested live with real REMOTEID/VCHKEY values: still always
+        # created a new voucher. The classic gateway's own documented way
+        # to Alter is the SAME envelope as Create below, just with
+        # ACTION="Alter" plus REMOTEID/VCHKEY attributes already included
+        # in voucher_xml above - single envelope for both actions now.
+        xml_request = f"""<ENVELOPE>
+    <HEADER>
+        <TALLYREQUEST>Import Data</TALLYREQUEST>
+    </HEADER>
+    <BODY>
+        <IMPORTDATA>
+            <REQUESTDESC>
+                <REPORTNAME>Vouchers</REPORTNAME>
+                <STATICVARIABLES>
+                    <SVCURRENTCOMPANY>{company_name}</SVCURRENTCOMPANY>
+                </STATICVARIABLES>
+            </REQUESTDESC>
+            <REQUESTDATA>
+                {master_messages_xml}
+                <TALLYMESSAGE xmlns:UDF="TallyUDF">
+                    {voucher_xml}
                 </TALLYMESSAGE>
             </REQUESTDATA>
         </IMPORTDATA>

@@ -481,6 +481,16 @@ class TallyClient:
 			vouchers.append({
 				"guid": self._extract_value(voucher.get("GUID", "")),
 				"master_id": self._extract_value(voucher.get("MASTERID", "")),
+				# VCHKEY is an XML ATTRIBUTE on <VOUCHER> (confirmed in the raw
+				# response), not a child element - parse_xml_response prefixes
+				# attributes with "@"
+				"vchkey": self._extract_value(voucher.get("@VCHKEY", "")),
+				# ALTERID is Tally's optimistic-concurrency token for this
+				# object - sending it back on Alter appears required for
+				# Tally to accept the match instead of silently creating a
+				# new voucher (confirmed: Alter with correct MASTERID/
+				# REMOTEID/VCHKEY but no ALTERID still created a new one).
+				"alter_id": self._extract_value(voucher.get("ALTERID", "")),
 				"voucher_type": self._extract_value(voucher.get("VOUCHERTYPENAME", "")),
 				"voucher_number": self._extract_value(voucher.get("VOUCHERNUMBER", "")),
 				"date": self._convert_tally_date(self._extract_value(voucher.get("DATE", ""))),
@@ -525,6 +535,8 @@ class TallyClient:
 			action = kwargs.get('action') or 'Create'
 			master_id = kwargs.get('master_id')
 			remote_id = kwargs.get('remote_id')
+			vchkey = kwargs.get('vchkey')
+			alter_id = kwargs.get('alter_id')
 
 			if voucher_type.lower() == 'journal':
 				xml_response = self.client.create_journal_voucher(
@@ -571,7 +583,9 @@ class TallyClient:
 					gst_registration_type=gst_registration_type,
 					action=action,
 					master_id=master_id,
-					remote_id=remote_id
+					remote_id=remote_id,
+					vchkey=vchkey,
+					alter_id=alter_id
 				)
 			else:
 				frappe.throw(_("Voucher type {0} not yet supported").format(voucher_type))
